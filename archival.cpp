@@ -300,7 +300,7 @@ Archival::UndoBlock (const Json::Value& data)
   auto& stmt = Prepare (1, R"(
     SELECT `height`, `hash`, `last_id`
       FROM `blocks`
-      WHERE `height` + 1 <= ?
+      WHERE `height` < ?
       ORDER BY `height` DESC
       LIMIT 1
   )");
@@ -376,7 +376,7 @@ Archival::StartBlock (const Json::Value& data)
       stmt = &Prepare (1, R"(
         SELECT `height`, `hash`, `last_id`
           FROM `blocks`
-          WHERE `height` + 1 >= ?
+          WHERE `height` >= ? - 1
           ORDER BY `height` ASC
           LIMIT 1
       )");
