@@ -270,6 +270,12 @@ TEST_F (ArchivalTests, ProcessingBlocks)
   batch.AbortTransaction ();
 
   ExpectBlocks (10, 2, 3);
+
+  /* Nothing of the aborted block is written with the next commit.  */
+  batch.BeginTransaction ();
+  batch.CommitTransaction ();
+
+  ExpectBlocks (10, 2, 3);
 }
 
 TEST_F (ArchivalTests, UndoBlocks)
@@ -322,6 +328,11 @@ TEST_F (ArchivalTests, BlocksInOneTransaction)
     {
       b.Insert ("test").Set ("number", 1).Set ("text", "foo");
     };
+  const auto insertMore = [] (Archival::Block& b)
+    {
+      b.Insert ("test").Set ("number", 1).Set ("text", "foo")
+          .Set ("with_default", 0);
+    };
 
   /* Counts the statements executed on our connection so far.  */
   const auto countStatements = [this] (const std::string& kind)
@@ -337,16 +348,44 @@ TEST_F (ArchivalTests, BlocksInOneTransaction)
   RunBlock (batch, 10, Archival::Op::INITIALISATION, insert);
   batch.CommitTransaction ();
 
-  /* Only the first block has to read its parent.  */
+  /* Only the first block has to read its parent, and the rows of each table
+     are written with one statement, also if they set different columns.  */
   const int selects = countStatements ("select");
+  const int inserts = countStatements ("insert");
   batch.BeginTransaction ();
-  RunBlock (batch, 11, Archival::Op::FORWARD, insert);
+  RunBlock (batch, 11, Archival::Op::FORWARD, insertMore);
   RunBlock (batch, 12, Archival::Op::FORWARD, insert);
-  RunBlock (batch, 13, Archival::Op::FORWARD, insert);
+  RunBlock (batch, 13, Archival::Op::FORWARD, insertMore);
   batch.CommitTransaction ();
   EXPECT_EQ (countStatements ("select"), selects + 1);
+  EXPECT_EQ (countStatements ("insert"), inserts + 2);
 
-  ExpectBlocks (10, 4, 4);
+  /* The statements are then reused with a single row again.  */
+  batch.BeginTransaction ();
+  RunBlock (batch, 14, Archival::Op::FORWARD, insertMore);
+  batch.CommitTransaction ();
+
+  ExpectBlocks (10, 5, 5);
+
+  mypp::Statement stmt(*db.Get ());
+  stmt.Prepare (0, R"(
+    SELECT *
+      FROM `test`
+      ORDER BY `id`
+  )");
+  stmt.Query ();
+  /* Blocks 10 and 12 do not set the column and get its default.  */
+  const int64_t withDefault[] = {42, 0, 42, 0, 0};
+  for (int i = 0; i < 5; ++i)
+    {
+      ASSERT_TRUE (stmt.Fetch ());
+      EXPECT_EQ (stmt.Get<int64_t> ("id"), 1 + i);
+      EXPECT_EQ (stmt.Get<int64_t> ("height"), 10 + i);
+      EXPECT_EQ (stmt.Get<int64_t> ("number"), 1);
+      EXPECT_EQ (stmt.Get<std::string> ("text"), "foo");
+      EXPECT_EQ (stmt.Get<int64_t> ("with_default"), withDefault[i]);
+    }
+  EXPECT_FALSE (stmt.Fetch ());
 }
 
 TEST_F (ArchivalTests, AutoRemovalOfFutureBlocks)
@@ -446,6 +485,18 @@ TEST_F (ArchivalTests, InsertionFields)
               b.Insert ("test")
                   .Set ("number", static_cast<unsigned> (7))
                   .Set ("text", "unsigned");
+
+              /* Columns can be left out in some rows, which get the default
+                 value there.  */
+              b.Insert ("test")
+                  .Set ("number", 8)
+                  .Set ("text", "optional")
+                  .Set ("blob", "data")
+                  .Set ("nullable", 9)
+                  .Set ("with_default", 10);
+              b.Insert ("test")
+                  .Set ("number", 11)
+                  .Set ("text", "default");
             });
   batch.CommitTransaction ();
 
@@ -476,6 +527,23 @@ TEST_F (ArchivalTests, InsertionFields)
   ASSERT_TRUE (stmt.Fetch ());
   EXPECT_EQ (stmt.Get<int64_t> ("number"), 7);
   EXPECT_EQ (stmt.Get<std::string> ("text"), "unsigned");
+  EXPECT_TRUE (stmt.IsNull ("blob"));
+  EXPECT_TRUE (stmt.IsNull ("nullable"));
+  EXPECT_EQ (stmt.Get<int64_t> ("with_default"), 42);
+
+  ASSERT_TRUE (stmt.Fetch ());
+  EXPECT_EQ (stmt.Get<int64_t> ("number"), 8);
+  EXPECT_EQ (stmt.Get<std::string> ("text"), "optional");
+  EXPECT_EQ (stmt.GetBlob ("blob"), "data");
+  EXPECT_EQ (stmt.Get<int64_t> ("nullable"), 9);
+  EXPECT_EQ (stmt.Get<int64_t> ("with_default"), 10);
+
+  ASSERT_TRUE (stmt.Fetch ());
+  EXPECT_EQ (stmt.Get<int64_t> ("number"), 11);
+  EXPECT_EQ (stmt.Get<std::string> ("text"), "default");
+  EXPECT_TRUE (stmt.IsNull ("blob"));
+  EXPECT_TRUE (stmt.IsNull ("nullable"));
+  EXPECT_EQ (stmt.Get<int64_t> ("with_default"), 42);
 
   EXPECT_FALSE (stmt.Fetch ());
 }
@@ -622,9 +690,11 @@ TEST_F (ArchivalTests, InsertionError)
   stmt.Execute ();
 
   EXPECT_DEATH (
-      arxBlock->Insert ("test")
-          .Set ("number", 42)
-          .Set ("text", "bar"),
+      {
+        arxBlock->Insert ("test").Set ("number", 42).Set ("text", "bar");
+        block.Finish ();
+        batch.CommitTransaction ();
+      },
       "Failed to insert into archival table `test`");
 
   batch.AbortTransaction ();

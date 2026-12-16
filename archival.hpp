@@ -22,17 +22,26 @@
 #include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace xaya
 {
 
 /**
- * Coprocessor that maintains an archival MySQL database.
+ * Coprocessor that maintains an archival database.  This requires a MariaDB
+ * server (and does not work with MySQL), as rows are inserted with batch
+ * parameter binding.
  *
  * Application-specific schema setup and the set of valid insertion tables
  * are supplied by a concrete subclass.  The generic block table is managed
  * by this class itself.  The instance must be the only writer of the
  * archival database.
+ *
+ * Rows are queued and written in batches, at the latest when the transaction
+ * is committed.  Inside a transaction, they are not necessarily written in
+ * the order in which they were inserted, so the tables must not have foreign
+ * keys or triggers depending on that.  A column must always be set with the
+ * same type (string or integer) in the rows of a table.
  */
 class Archival : public Coprocessor
 {
@@ -100,6 +109,50 @@ private:
    */
   std::optional<std::pair<uint64_t, uint256>> lastBlock;
 
+  /** The values of one column in the rows queued for a table.  */
+  template <typename T>
+    struct PendingColumn
+  {
+    /** The value in each row (a placeholder where the column is not set).  */
+    std::vector<T> values;
+    /**
+     * For each row, whether the column is not set.  It then gets its default
+     * value, as if it was left out in an INSERT of just that row.
+     */
+    std::vector<bool> unset;
+
+    /**
+     * Extends the column to the given number of rows, where it is not set
+     * in the new ones.
+     */
+    void
+    Pad (const size_t num)
+    {
+      values.resize (num);
+      unset.resize (num, true);
+    }
+  };
+
+  /**
+   * The rows queued for one table.  The vectors of a column can be shorter
+   * than the number of rows, if it is not set in the last ones.
+   */
+  struct PendingRows
+  {
+    /** The number of rows.  */
+    size_t num = 0;
+    /** The string columns set in at least one row, by name.  */
+    std::map<std::string, PendingColumn<std::string>> strings;
+    /** The integer columns set in at least one row, by name.  */
+    std::map<std::string, PendingColumn<int64_t>> ints;
+  };
+
+  /** Rows of the current transaction that are not yet written, by table.  */
+  std::map<std::string, PendingRows> pendingRows;
+
+  /** Total number of rows in pendingRows.  */
+  size_t numPendingRows = 0;
+
   /** Set to true if the "test" table has been added.  */
   bool testTable = false;
 
@@ -138,6 +191,19 @@ private:
    * Returns a (potentially reused) prepared statement for the given SQL.
    */
   mypp::Statement& Prepare (unsigned numParams, const std::string& sql);
+
+  /**
+   * Queues a row with the given column values for insertion into a table.
+   */
+  void QueueRow (const std::string& table,
+                 const std::map<std::string, std::string>& stringFields,
+                 const std::map<std::string, int64_t>& intFields);
+
+  /**
+   * Writes all queued rows to the database.  This must be done before rows
+   * are read or deleted, and before committing.
+   */
+  void WritePending ();
 
   /**
    * Rolls back the given block.  This is a one-off operation and does not
@@ -225,7 +291,8 @@ public:
 /**
  * A currently active insertion into an archival table.  This instance is
  * returned temporarily from Block::Insert, fields can be set on it, and
- * when it gets destructed, the insertion is actually done in the database.
+ * when it gets destructed, the row is queued to be written to the database.
+ * This must happen before the block is finished.
  */
 class Archival::Insertion
 {
@@ -286,12 +353,12 @@ public:
   static Insertion Dummy (const std::string& table);
 
   /**
-   * Finishes the insertion by executing the INSERT statement.
+   * Finishes the insertion by queueing the row to be written.
    */
   ~Insertion ();
 
   /**
-   * Resets / clears the instance, i.e. commits the contained insertion,
+   * Resets / clears the instance, i.e. finishes the contained insertion,
    * as if it was being moved out.
    */
   void Reset ();
