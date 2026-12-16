@@ -22,17 +22,25 @@
 #include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace xaya
 {
 
 /**
- * Coprocessor that maintains an archival MySQL database.
+ * Coprocessor that maintains an archival database.  This requires a MariaDB
+ * server (and does not work with MySQL), as rows are inserted with batch
+ * parameter binding.
  *
  * Application-specific schema setup and the set of valid insertion tables
  * are supplied by a concrete subclass.  The generic block table is managed
  * by this class itself.  The instance must be the only writer of the
  * archival database.
+ *
+ * Rows are queued and written in batches, at the latest when the transaction
+ * is committed.  Inside a transaction, they are not necessarily written in
+ * the order in which they were inserted, so the tables must not have foreign
+ * keys or triggers depending on that.
  */
 class Archival : public Coprocessor
 {
@@ -100,6 +108,27 @@ private:
    */
   std::optional<std::pair<uint64_t, uint256>> lastBlock;
 
+  /** Rows that will be inserted with the same SQL statement.  */
+  struct PendingRows
+  {
+    /** The table they are inserted into.  */
+    std::string table;
+    /** The values of each string column (for all rows).  */
+    std::vector<std::vector<std::string>> strings;
+    /** The values of each int column (for all rows).  */
+    std::vector<std::vector<int64_t>> ints;
+  };
+
+  /**
+   * Rows of the current transaction that are not yet written, by the SQL
+   * statement inserting them and the number of string columns in it (which
+   * come first, followed by the int columns).
+   */
+  std::map<std::pair<std::string, size_t>, PendingRows> pendingRows;
+
+  /** Total number of rows in pendingRows.  */
+  size_t numPendingRows = 0;
+
   /** Set to true if the "test" table has been added.  */
   bool testTable = false;
 
@@ -138,6 +167,19 @@ private:
    * Returns a (potentially reused) prepared statement for the given SQL.
    */
   mypp::Statement& Prepare (unsigned numParams, const std::string& sql);
+
+  /**
+   * Queues a row with the given column values for insertion into a table.
+   */
+  void QueueRow (const std::string& table,
+                 const std::map<std::string, std::string>& stringFields,
+                 const std::map<std::string, int64_t>& intFields);
+
+  /**
+   * Writes all queued rows to the database.  This must be done before rows
+   * are read or deleted, and before committing.
+   */
+  void WritePending ();
 
   /**
    * Rolls back the given block.  This is a one-off operation and does not
@@ -225,7 +267,8 @@ public:
 /**
  * A currently active insertion into an archival table.  This instance is
  * returned temporarily from Block::Insert, fields can be set on it, and
- * when it gets destructed, the insertion is actually done in the database.
+ * when it gets destructed, the row is queued to be written to the database.
+ * This must happen before the block is finished.
  */
 class Archival::Insertion
 {
@@ -286,12 +329,12 @@ public:
   static Insertion Dummy (const std::string& table);
 
   /**
-   * Finishes the insertion by executing the INSERT statement.
+   * Finishes the insertion by queueing the row to be written.
    */
   ~Insertion ();
 
   /**
-   * Resets / clears the instance, i.e. commits the contained insertion,
+   * Resets / clears the instance, i.e. finishes the contained insertion,
    * as if it was being moved out.
    */
   void Reset ();

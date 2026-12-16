@@ -270,6 +270,12 @@ TEST_F (ArchivalTests, ProcessingBlocks)
   batch.AbortTransaction ();
 
   ExpectBlocks (10, 2, 3);
+
+  /* Nothing of the aborted block is written with the next commit.  */
+  batch.BeginTransaction ();
+  batch.CommitTransaction ();
+
+  ExpectBlocks (10, 2, 3);
 }
 
 TEST_F (ArchivalTests, UndoBlocks)
@@ -337,16 +343,41 @@ TEST_F (ArchivalTests, BlocksInOneTransaction)
   RunBlock (batch, 10, Archival::Op::INITIALISATION, insert);
   batch.CommitTransaction ();
 
-  /* Only the first block has to read its parent.  */
+  /* Only the first block has to read its parent, and the rows of each table
+     are written with one statement.  */
   const int selects = countStatements ("select");
+  const int inserts = countStatements ("insert");
   batch.BeginTransaction ();
   RunBlock (batch, 11, Archival::Op::FORWARD, insert);
   RunBlock (batch, 12, Archival::Op::FORWARD, insert);
   RunBlock (batch, 13, Archival::Op::FORWARD, insert);
   batch.CommitTransaction ();
   EXPECT_EQ (countStatements ("select"), selects + 1);
+  EXPECT_EQ (countStatements ("insert"), inserts + 2);
 
-  ExpectBlocks (10, 4, 4);
+  /* The statements are then reused with a single row again.  */
+  batch.BeginTransaction ();
+  RunBlock (batch, 14, Archival::Op::FORWARD, insert);
+  batch.CommitTransaction ();
+
+  ExpectBlocks (10, 5, 5);
+
+  mypp::Statement stmt(*db.Get ());
+  stmt.Prepare (0, R"(
+    SELECT *
+      FROM `test`
+      ORDER BY `id`
+  )");
+  stmt.Query ();
+  for (int i = 0; i < 5; ++i)
+    {
+      ASSERT_TRUE (stmt.Fetch ());
+      EXPECT_EQ (stmt.Get<int64_t> ("id"), 1 + i);
+      EXPECT_EQ (stmt.Get<int64_t> ("height"), 10 + i);
+      EXPECT_EQ (stmt.Get<int64_t> ("number"), 1);
+      EXPECT_EQ (stmt.Get<std::string> ("text"), "foo");
+    }
+  EXPECT_FALSE (stmt.Fetch ());
 }
 
 TEST_F (ArchivalTests, AutoRemovalOfFutureBlocks)
@@ -622,9 +653,11 @@ TEST_F (ArchivalTests, InsertionError)
   stmt.Execute ();
 
   EXPECT_DEATH (
-      arxBlock->Insert ("test")
-          .Set ("number", 42)
-          .Set ("text", "bar"),
+      {
+        arxBlock->Insert ("test").Set ("number", 42).Set ("text", "bar");
+        block.Finish ();
+        batch.CommitTransaction ();
+      },
       "Failed to insert into archival table `test`");
 
   batch.AbortTransaction ();
