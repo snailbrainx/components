@@ -297,6 +297,56 @@ TEST_F (ArchivalTests, UndoBlocks)
   batch.CommitTransaction ();
 
   ExpectBlocks (10, 0, 0);
+
+  /* Undo a block in the same transaction in which it was attached.  */
+  batch.BeginTransaction ();
+  RunBlock (batch, 10, Archival::Op::INITIALISATION);
+  RunBlock (batch, 11, Archival::Op::FORWARD, [] (Archival::Block& b)
+    {
+      b.Insert ("test").Set ("number", 1).Set ("text", "foo");
+    });
+  RunBlock (batch, 11, Archival::Op::BACKWARD);
+  batch.CommitTransaction ();
+
+  ExpectBlocks (10, 1, 0);
+}
+
+TEST_F (ArchivalTests, BlocksInOneTransaction)
+{
+  TestArchival arx(db.Get ());
+
+  CoprocessorBatch batch;
+  batch.Add ("arx", arx);
+
+  const auto insert = [] (Archival::Block& b)
+    {
+      b.Insert ("test").Set ("number", 1).Set ("text", "foo");
+    };
+
+  /* Counts the statements executed on our connection so far.  */
+  const auto countStatements = [this] (const std::string& kind)
+    {
+      mypp::Statement stmt(*db.Get ());
+      stmt.Prepare (0, "SHOW SESSION STATUS LIKE 'Com_" + kind + "'");
+      stmt.Query ();
+      CHECK (stmt.Fetch ());
+      return std::stoi (stmt.Get<std::string> ("Value"));
+    };
+
+  batch.BeginTransaction ();
+  RunBlock (batch, 10, Archival::Op::INITIALISATION, insert);
+  batch.CommitTransaction ();
+
+  /* Only the first block has to read its parent.  */
+  const int selects = countStatements ("select");
+  batch.BeginTransaction ();
+  RunBlock (batch, 11, Archival::Op::FORWARD, insert);
+  RunBlock (batch, 12, Archival::Op::FORWARD, insert);
+  RunBlock (batch, 13, Archival::Op::FORWARD, insert);
+  batch.CommitTransaction ();
+  EXPECT_EQ (countStatements ("select"), selects + 1);
+
+  ExpectBlocks (10, 4, 4);
 }
 
 TEST_F (ArchivalTests, AutoRemovalOfFutureBlocks)
@@ -317,15 +367,19 @@ TEST_F (ArchivalTests, AutoRemovalOfFutureBlocks)
 
   ExpectBlocks (10, 3, 1);
 
-  /* Replace block 11, which removes the old block 11 and block 12.  */
+  /* Replace block 11, which removes the old block 11 and all blocks after it,
+     including one attached in the same transaction.  */
   batch.BeginTransaction ();
+  RunBlock (batch, 13, Archival::Op::FORWARD);
   RunBlock (batch, 11, Archival::Op::FORWARD);
   batch.CommitTransaction ();
 
   ExpectBlocks (10, 2, 0);
 
-  /* Initialise at a later height, removing all previous blocks.  */
+  /* Initialise at a later height, removing all previous blocks (again
+     including one attached in the same transaction).  */
   batch.BeginTransaction ();
+  RunBlock (batch, 12, Archival::Op::FORWARD);
   RunBlock (batch, 20, Archival::Op::INITIALISATION);
   batch.CommitTransaction ();
 

@@ -18,8 +18,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
+#include <utility>
 
 namespace xaya
 {
@@ -29,7 +31,8 @@ namespace xaya
  *
  * Application-specific schema setup and the set of valid insertion tables
  * are supplied by a concrete subclass.  The generic block table is managed
- * by this class itself.
+ * by this class itself.  The instance must be the only writer of the
+ * archival database.
  */
 class Archival : public Coprocessor
 {
@@ -89,6 +92,13 @@ private:
 
   /** The last auto-generated ID given out.  */
   IdT lastId = 0;
+
+  /**
+   * Height and hash of the block finished last in the current transaction,
+   * if it is still the best block.  The next block can then be attached
+   * without reading it from the database.
+   */
+  std::optional<std::pair<uint64_t, uint256>> lastBlock;
 
   /** Set to true if the "test" table has been added.  */
   bool testTable = false;

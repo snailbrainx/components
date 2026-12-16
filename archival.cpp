@@ -234,6 +234,7 @@ Archival::CommitTransaction ()
 
   db->Execute ("COMMIT");
   transaction = false;
+  lastBlock.reset ();
 }
 
 void
@@ -254,6 +255,7 @@ Archival::AbortTransaction ()
   /* By rolling back the database transaction, we effectively also
      cancelled the current block update operation, if there was one.  */
   active = false;
+  lastBlock.reset ();
 
   LOG (WARNING) << "Aborting still active MySQL transaction";
   try
@@ -291,6 +293,8 @@ Archival::UndoBlock (const Json::Value& data)
   CHECK (db != nullptr) << "Archival has no database connection";
   CHECK (transaction) << "No transaction is active";
   CHECK (!active) << "The current block update is not yet finished";
+
+  lastBlock.reset ();
 
   xaya::uint256 parent;
   ParseBlockData (data, parent);
@@ -358,8 +362,13 @@ Archival::StartBlock (const Json::Value& data)
       << "No parent hash provided for processing block forward";
 
   /* In the most common case, this is called for attaching a new block
-     on top of the existing best block.  Thus we look at the last block in
-     the database and check whether it fits.  */
+     on top of the existing best block.  If we finished that block in the
+     current transaction, we know already that it fits (and lastId is still
+     its last_id).  Otherwise we look at the last block in the database and
+     check whether it fits.  */
+  if (lastBlock == std::make_pair (height - 1, parent))
+    return;
+
   auto* stmt = &Prepare (0, R"(
     SELECT `height`, `hash`, `last_id`
       FROM `blocks`
@@ -419,6 +428,7 @@ Archival::FinishBlock ()
   stmt.Bind<int64_t> (3, lastId);
   stmt.Execute ();
 
+  lastBlock = std::make_pair (height, hash);
   active = false;
 }
 
