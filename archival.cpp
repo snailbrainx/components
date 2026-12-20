@@ -20,6 +20,14 @@ namespace
 {
 
 /**
+ * Number of queued rows at which they are written to the database, also
+ * while the transaction is still ongoing.  This bounds the memory used, and
+ * saves nearly all round trips to the server already.  A batch must also fit
+ * into max_allowed_packet of the server (16 MiB by default).
+ */
+constexpr size_t MAX_PENDING_ROWS = 1'000;
+
+/**
  * Generic schema managed by the library itself.  Application-specific tables
  * are created by the concrete subclass in SetupSchema.
  */
@@ -114,6 +122,7 @@ Archival::AddTestTable ()
         `text` VARCHAR(64) NOT NULL,
         `blob` BLOB NULL,
         `nullable` BIGINT NULL,
+        `with_default` BIGINT NOT NULL DEFAULT 42,
         INDEX `test_by_height` (`height`)
       )
     )");
@@ -215,6 +224,110 @@ Archival::Prepare (const unsigned numParams, const std::string& sql)
 }
 
 void
+Archival::QueueRow (const std::string& table,
+                    const std::map<std::string, std::string>& stringFields,
+                    const std::map<std::string, int64_t>& intFields)
+{
+  CHECK (transaction) << "No transaction is active";
+
+  auto& rows = pendingRows[table];
+  const auto addFields = [&rows] (auto& columns, const auto& fields)
+    {
+      for (const auto& entry : fields)
+        {
+          auto& col = columns[entry.first];
+          /* The column is not set in the rows queued since it was set
+             last (or in all of them, if it is new).  */
+          col.Pad (rows.num);
+          col.values.push_back (entry.second);
+          col.unset.push_back (false);
+        }
+    };
+  addFields (rows.strings, stringFields);
+  addFields (rows.ints, intFields);
+  ++rows.num;
+
+  for (const auto& entry : rows.strings)
+    CHECK_EQ (rows.ints.count (entry.first), 0)
+        << "Column `" << entry.first << "` of table `" << table
+        << "` is set both as string and integer";
+
+  ++numPendingRows;
+  if (numPendingRows >= MAX_PENDING_ROWS)
+    WritePending ();
+}
+
+void
+Archival::WritePending ()
+{
+  for (auto& entry : pendingRows)
+    {
+      const auto& table = entry.first;
+      auto& rows = entry.second;
+
+      std::ostringstream sql;
+      std::ostringstream placeholders;
+      sql << "INSERT INTO `" << table << "` (";
+      std::string separator;
+      const auto addColumns = [&] (auto& columns)
+        {
+          for (auto& colEntry : columns)
+            {
+              sql << separator << "`" << colEntry.first << "`";
+              placeholders << separator << "?";
+              separator = ", ";
+              colEntry.second.Pad (rows.num);
+            }
+        };
+      addColumns (rows.strings);
+      addColumns (rows.ints);
+      sql << ") VALUES (" << placeholders.str () << ")";
+
+      try
+        {
+          auto& stmt = Prepare (rows.strings.size () + rows.ints.size (),
+                                sql.str ());
+          unsigned param = 0;
+          for (const auto& colEntry : rows.strings)
+            {
+              const auto& col = colEntry.second;
+              if (table == "blocks")
+                /* The generic blocks table has exactly one string column,
+                   which is the block hash.  This is binary data and stored
+                   in a BLOB, so bind it as such.  For application tables,
+                   we do not know the column types and bind all strings
+                   as text.  */
+                stmt.BindBlob (param, col.values);
+              else
+                stmt.Bind (param, col.values);
+              stmt.BindDefault (param++, col.unset);
+            }
+          for (const auto& colEntry : rows.ints)
+            {
+              const auto& col = colEntry.second;
+              stmt.Bind (param, col.values);
+              stmt.BindDefault (param++, col.unset);
+            }
+          stmt.Execute ();
+        }
+      catch (const mypp::Error& exc)
+        {
+          /* We must not throw an exception, as this may be called from the
+             destructor of an Insertion, and that could terminate the process
+             during stack unwinding.  But we also must not silently ignore
+             a failed insertion, as that would make the archival database
+             inconsistent with the game state.  */
+          LOG (FATAL)
+              << "Failed to insert into archival table `" << table
+              << "`: " << exc.what ();
+        }
+    }
+
+  pendingRows.clear ();
+  numPendingRows = 0;
+}
+
+void
 Archival::BeginTransaction ()
 {
   CHECK (db != nullptr) << "Archival has no database connection";
@@ -232,8 +345,10 @@ Archival::CommitTransaction ()
   CHECK (transaction) << "No transaction is active";
   CHECK (!active) << "The current block update is not yet finished";
 
+  WritePending ();
   db->Execute ("COMMIT");
   transaction = false;
+  lastBlock.reset ();
 }
 
 void
@@ -254,6 +369,9 @@ Archival::AbortTransaction ()
   /* By rolling back the database transaction, we effectively also
      cancelled the current block update operation, if there was one.  */
   active = false;
+  lastBlock.reset ();
+  pendingRows.clear ();
+  numPendingRows = 0;
 
   LOG (WARNING) << "Aborting still active MySQL transaction";
   try
@@ -291,6 +409,9 @@ Archival::UndoBlock (const Json::Value& data)
   CHECK (db != nullptr) << "Archival has no database connection";
   CHECK (transaction) << "No transaction is active";
   CHECK (!active) << "The current block update is not yet finished";
+
+  WritePending ();
+  lastBlock.reset ();
 
   xaya::uint256 parent;
   ParseBlockData (data, parent);
@@ -337,6 +458,7 @@ Archival::InitialBlock (const Json::Value& data)
   xaya::uint256 parent;
   ParseBlockData (data, parent);
 
+  WritePending ();
   RemoveBlocksFromHeight (0);
   RemoveFromId (0);
 
@@ -358,8 +480,14 @@ Archival::StartBlock (const Json::Value& data)
       << "No parent hash provided for processing block forward";
 
   /* In the most common case, this is called for attaching a new block
-     on top of the existing best block.  Thus we look at the last block in
-     the database and check whether it fits.  */
+     on top of the existing best block.  If we finished that block in the
+     current transaction, we know already that it fits (and lastId is still
+     its last_id).  Otherwise we look at the last block in the database and
+     check whether it fits.  */
+  if (lastBlock == std::make_pair (height - 1, parent))
+    return;
+
+  WritePending ();
   auto* stmt = &Prepare (0, R"(
     SELECT `height`, `hash`, `last_id`
       FROM `blocks`
@@ -407,18 +535,16 @@ Archival::FinishBlock ()
   CHECK (db != nullptr) << "Archival has no database connection";
   CHECK (active) << "There is no active block update";
 
-  auto& stmt = Prepare (4, R"(
-    INSERT INTO `blocks`
-      (`height`, `date`, `hash`, `last_id`)
-      VALUES (?, ?, ?, ?)
-  )");
-  stmt.Bind<int64_t> (0, height);
+  std::map<std::string, int64_t> intFields
+    {
+      {"height", height},
+      {"last_id", lastId},
+    };
   if (timestamp != 0)
-    stmt.Bind<int64_t> (1, timestamp);
-  stmt.BindBlob (2, hash.GetBinaryString ());
-  stmt.Bind<int64_t> (3, lastId);
-  stmt.Execute ();
+    intFields.emplace ("date", timestamp);
+  QueueRow ("blocks", {{"hash", hash.GetBinaryString ()}}, intFields);
 
+  lastBlock = std::make_pair (height, hash);
   active = false;
 }
 
@@ -500,58 +626,9 @@ Archival::Insertion::~Insertion ()
 {
   if (dummy)
     return;
+
   CHECK (arx->db != nullptr);
-
-  try
-    {
-      std::ostringstream sql;
-      sql << "INSERT INTO `" << table << "` (";
-
-      std::vector<std::string> allColumns;
-      for (const auto& entry : stringFields)
-        allColumns.push_back (entry.first);
-      for (const auto& entry : intFields)
-        allColumns.push_back (entry.first);
-
-      bool first = true;
-      for (const auto& col : allColumns)
-        {
-          if (first)
-            first = false;
-          else
-            sql << ", ";
-          sql << "`" << col << "`";
-        }
-
-      sql << ") VALUES (";
-      for (unsigned i = 0; i < stringFields.size () + intFields.size (); ++i)
-        {
-          if (i > 0)
-            sql << ", ";
-          sql << "?";
-        }
-      sql << ")";
-
-      auto& stmt = arx->Prepare (stringFields.size () + intFields.size (),
-                                 sql.str ());
-      unsigned param = 0;
-      for (const auto& entry : stringFields)
-        stmt.Bind (param++, entry.second);
-      for (const auto& entry : intFields)
-        stmt.Bind (param++, entry.second);
-      stmt.Execute ();
-    }
-  catch (const mypp::Error& exc)
-    {
-      /* We must not throw an exception out of a destructor, as that could
-         terminate the process during stack unwinding.  But we also must not
-         silently ignore a failed insertion, as that would make the archival
-         database inconsistent with the game state.  */
-      LOG (FATAL)
-          << "Failed to insert into archival table `" << table
-          << "` (id " << id << ", height " << arx->height
-          << "): " << exc.what ();
-    }
+  arx->QueueRow (table, stringFields, intFields);
 }
 
 Archival::Insertion&
