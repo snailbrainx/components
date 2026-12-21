@@ -20,10 +20,11 @@ namespace
 {
 
 /**
- * Number of queued rows at which they are written to the database, also
- * while the transaction is still ongoing.  This bounds the memory used, and
- * saves nearly all round trips to the server already.  A batch must also fit
- * into max_allowed_packet of the server (16 MiB by default).
+ * Number of queued rows per table at which that table's rows are written to
+ * the database, also while the transaction is still ongoing.  This bounds the
+ * memory used per table and keeps batches full when rows are inserted into
+ * many tables interleaved.  A batch must also fit into max_allowed_packet of
+ * the server (16 MiB by default).
  */
 constexpr size_t MAX_PENDING_ROWS = 1'000;
 
@@ -252,79 +253,81 @@ Archival::QueueRow (const std::string& table,
         << "Column `" << entry.first << "` of table `" << table
         << "` is set both as string and integer";
 
-  ++numPendingRows;
-  if (numPendingRows >= MAX_PENDING_ROWS)
-    WritePending ();
+  if (rows.num >= MAX_PENDING_ROWS)
+    {
+      WritePendingTable (table, rows);
+      pendingRows.erase (table);
+    }
+}
+
+void
+Archival::WritePendingTable (const std::string& table, PendingRows& rows)
+{
+  std::ostringstream sql;
+  std::ostringstream placeholders;
+  sql << "INSERT INTO `" << table << "` (";
+  std::string separator;
+  const auto addColumns = [&] (auto& columns)
+    {
+      for (auto& colEntry : columns)
+        {
+          sql << separator << "`" << colEntry.first << "`";
+          placeholders << separator << "?";
+          separator = ", ";
+          colEntry.second.Pad (rows.num);
+        }
+    };
+  addColumns (rows.strings);
+  addColumns (rows.ints);
+  sql << ") VALUES (" << placeholders.str () << ")";
+
+  try
+    {
+      auto& stmt = Prepare (rows.strings.size () + rows.ints.size (),
+                            sql.str ());
+      unsigned param = 0;
+      for (const auto& colEntry : rows.strings)
+        {
+          const auto& col = colEntry.second;
+          if (table == "blocks")
+            /* The generic blocks table has exactly one string column,
+               which is the block hash.  This is binary data and stored
+               in a BLOB, so bind it as such.  For application tables,
+               we do not know the column types and bind all strings
+               as text.  */
+            stmt.BindBlob (param, col.values);
+          else
+            stmt.Bind (param, col.values);
+          stmt.BindDefault (param++, col.unset);
+        }
+      for (const auto& colEntry : rows.ints)
+        {
+          const auto& col = colEntry.second;
+          stmt.Bind (param, col.values);
+          stmt.BindDefault (param++, col.unset);
+        }
+      stmt.Execute ();
+    }
+  catch (const mypp::Error& exc)
+    {
+      /* We must not throw an exception, as this may be called from the
+         destructor of an Insertion, and that could terminate the process
+         during stack unwinding.  But we also must not silently ignore
+         a failed insertion, as that would make the archival database
+         inconsistent with the game state.  */
+      LOG (FATAL)
+          << "Failed to insert into archival table `" << table
+          << "`: " << exc.what ();
+    }
 }
 
 void
 Archival::WritePending ()
 {
   for (auto& entry : pendingRows)
-    {
-      const auto& table = entry.first;
-      auto& rows = entry.second;
-
-      std::ostringstream sql;
-      std::ostringstream placeholders;
-      sql << "INSERT INTO `" << table << "` (";
-      std::string separator;
-      const auto addColumns = [&] (auto& columns)
-        {
-          for (auto& colEntry : columns)
-            {
-              sql << separator << "`" << colEntry.first << "`";
-              placeholders << separator << "?";
-              separator = ", ";
-              colEntry.second.Pad (rows.num);
-            }
-        };
-      addColumns (rows.strings);
-      addColumns (rows.ints);
-      sql << ") VALUES (" << placeholders.str () << ")";
-
-      try
-        {
-          auto& stmt = Prepare (rows.strings.size () + rows.ints.size (),
-                                sql.str ());
-          unsigned param = 0;
-          for (const auto& colEntry : rows.strings)
-            {
-              const auto& col = colEntry.second;
-              if (table == "blocks")
-                /* The generic blocks table has exactly one string column,
-                   which is the block hash.  This is binary data and stored
-                   in a BLOB, so bind it as such.  For application tables,
-                   we do not know the column types and bind all strings
-                   as text.  */
-                stmt.BindBlob (param, col.values);
-              else
-                stmt.Bind (param, col.values);
-              stmt.BindDefault (param++, col.unset);
-            }
-          for (const auto& colEntry : rows.ints)
-            {
-              const auto& col = colEntry.second;
-              stmt.Bind (param, col.values);
-              stmt.BindDefault (param++, col.unset);
-            }
-          stmt.Execute ();
-        }
-      catch (const mypp::Error& exc)
-        {
-          /* We must not throw an exception, as this may be called from the
-             destructor of an Insertion, and that could terminate the process
-             during stack unwinding.  But we also must not silently ignore
-             a failed insertion, as that would make the archival database
-             inconsistent with the game state.  */
-          LOG (FATAL)
-              << "Failed to insert into archival table `" << table
-              << "`: " << exc.what ();
-        }
-    }
+    WritePendingTable (entry.first, entry.second);
 
   pendingRows.clear ();
-  numPendingRows = 0;
 }
 
 void
@@ -371,7 +374,6 @@ Archival::AbortTransaction ()
   active = false;
   lastBlock.reset ();
   pendingRows.clear ();
-  numPendingRows = 0;
 
   LOG (WARNING) << "Aborting still active MySQL transaction";
   try
