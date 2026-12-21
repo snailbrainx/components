@@ -150,9 +150,6 @@ private:
   /** Rows of the current transaction that are not yet written, by table.  */
   std::map<std::string, PendingRows> pendingRows;
 
-  /** Total number of rows in pendingRows.  */
-  size_t numPendingRows = 0;
-
   /** Set to true if the "test" table has been added.  */
   bool testTable = false;
 
@@ -198,6 +195,11 @@ private:
   void QueueRow (const std::string& table,
                  const std::map<std::string, std::string>& stringFields,
                  const std::map<std::string, int64_t>& intFields);
+
+  /**
+   * Writes the queued rows for one table to the database.
+   */
+  void WritePendingTable (const std::string& table, PendingRows& rows);
 
   /**
    * Writes all queued rows to the database.  This must be done before rows

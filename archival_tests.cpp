@@ -732,5 +732,61 @@ TEST_F (ArchivalTests, ChecksBlockFits)
   batch.AbortTransaction ();
 }
 
+TEST_F (ArchivalTests, PerTableBatchFlush)
+{
+  db.Get ().Execute (R"(
+    CREATE TABLE `extra` (
+      `id` BIGINT NOT NULL PRIMARY KEY,
+      `height` BIGINT NOT NULL,
+      `v` BIGINT NOT NULL
+    )
+  )");
+
+  TestArchival arx(db.Get (), {"extra"});
+
+  CoprocessorBatch batch;
+  batch.Add ("arx", arx);
+
+  const auto countRows = [this] (const std::string& table)
+    {
+      mypp::Statement stmt(*db.Get ());
+      stmt.Prepare (0, "SELECT COUNT(*) AS `cnt` FROM `" + table + "`");
+      stmt.Query ();
+      CHECK (stmt.Fetch ());
+      return stmt.Get<int64_t> ("cnt");
+    };
+
+  batch.BeginTransaction ();
+  RunBlock (batch, 10, Archival::Op::INITIALISATION,
+            [&] (Archival::Block& b) {
+              /* Queue 600 rows in each table (1,200 total, below 1,000 per
+                 table): neither table should flush yet.  */
+              for (int i = 0; i < 600; ++i)
+                {
+                  b.Insert ("test").Set ("number", i).Set ("text", "t");
+                  b.Insert ("extra").Set ("v", i);
+                }
+              EXPECT_EQ (countRows ("test"), 0);
+              EXPECT_EQ (countRows ("extra"), 0);
+
+              /* Queue 400 more rows into "test" (reaching 1,000): only "test"
+                 should flush, leaving "extra" buffered until commit.  */
+              for (int i = 600; i < 1'000; ++i)
+                b.Insert ("test").Set ("number", i).Set ("text", "t");
+              EXPECT_EQ (countRows ("test"), 1'000);
+              EXPECT_EQ (countRows ("extra"), 0);
+
+              /* Queue one more row into "test" after the flush to verify the
+                 table cleanly starts a fresh batch.  */
+              b.Insert ("test").Set ("number", 1'000).Set ("text", "t");
+              EXPECT_EQ (countRows ("test"), 1'000);
+            });
+  batch.CommitTransaction ();
+
+  ExpectBlocks (10, 1, 1'601);
+  EXPECT_EQ (countRows ("test"), 1'001);
+  EXPECT_EQ (countRows ("extra"), 600);
+}
+
 } // anonymous namespace
 } // namespace xaya
