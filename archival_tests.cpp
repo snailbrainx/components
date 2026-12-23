@@ -8,6 +8,7 @@
 
 #include <mypp/statement.hpp>
 #include <mypp/tempdb.hpp>
+#include <mypp/url.hpp>
 
 #include <glog/logging.h>
 
@@ -126,6 +127,14 @@ public:
   explicit
   TestArchival (mypp::Connection& db, std::set<std::string> t = {})
     : Archival (db), tables(std::move (t))
+  {
+    Initialise ();
+    AddTestTable ();
+  }
+
+  explicit
+  TestArchival (const std::string& url, std::set<std::string> t = {})
+    : Archival (url), tables(std::move (t))
   {
     Initialise ();
     AddTestTable ();
@@ -786,6 +795,283 @@ TEST_F (ArchivalTests, PerTableBatchFlush)
   ExpectBlocks (10, 1, 1'601);
   EXPECT_EQ (countRows ("test"), 1'001);
   EXPECT_EQ (countRows ("extra"), 600);
+}
+
+
+TEST_F (ArchivalTests, AsyncBatchedBlocks)
+{
+  db.Get ().Execute (R"(
+    CREATE TABLE `extra` (
+      `id` BIGINT NOT NULL PRIMARY KEY,
+      `height` BIGINT NOT NULL,
+      `v` BIGINT NOT NULL
+    )
+  )");
+
+  TestArchival arx(GetTempDbUrl (), {"extra"});
+
+  CoprocessorBatch batch;
+  batch.Add ("arx", arx);
+
+  batch.BeginTransaction ();
+  RunBlock (batch, 10, Archival::Op::INITIALISATION,
+            [] (Archival::Block& b) {
+              for (int i = 0; i < 1'500; ++i)
+                {
+                  b.Insert ("test").Set ("number", i).Set ("text", "a");
+                  b.Insert ("extra").Set ("v", i);
+                }
+            });
+  RunBlock (batch, 11, Archival::Op::FORWARD,
+            [] (Archival::Block& b) {
+              for (int i = 0; i < 1'000; ++i)
+                b.Insert ("test").Set ("number", 1'500 + i).Set ("text", "b");
+            });
+  batch.CommitTransaction ();
+
+  ExpectBlocks (10, 2, 4'000);
+
+  /* Verify exact block last_id progression across both blocks.  */
+  {
+    mypp::Statement stmt(*db.Get ());
+    stmt.Prepare (0, "SELECT `height`, `last_id` FROM `blocks` ORDER BY `height`");
+    stmt.Query ();
+    ASSERT_TRUE (stmt.Fetch ());
+    EXPECT_EQ (stmt.Get<int64_t> ("height"), 10);
+    EXPECT_EQ (stmt.Get<int64_t> ("last_id"), 3'000);
+    ASSERT_TRUE (stmt.Fetch ());
+    EXPECT_EQ (stmt.Get<int64_t> ("height"), 11);
+    EXPECT_EQ (stmt.Get<int64_t> ("last_id"), 4'000);
+    EXPECT_FALSE (stmt.Fetch ());
+  }
+
+  /* Verify every row's exact (id, height, number, text) in `test`,
+     including interleaved IDs (1, 3, ..., 2999) in block 10 and
+     consecutive IDs (3001..4000) in block 11.  */
+  {
+    mypp::Statement stmt(*db.Get ());
+    stmt.Prepare (0, "SELECT `id`, `height`, `number`, `text` FROM `test` ORDER BY `id`");
+    stmt.Query ();
+    for (int i = 0; i < 1'500; ++i)
+      {
+        ASSERT_TRUE (stmt.Fetch ());
+        EXPECT_EQ (stmt.Get<int64_t> ("id"), 2 * i + 1);
+        EXPECT_EQ (stmt.Get<int64_t> ("height"), 10);
+        EXPECT_EQ (stmt.Get<int64_t> ("number"), i);
+        EXPECT_EQ (stmt.Get<std::string> ("text"), "a");
+      }
+    for (int i = 0; i < 1'000; ++i)
+      {
+        ASSERT_TRUE (stmt.Fetch ());
+        EXPECT_EQ (stmt.Get<int64_t> ("id"), 3'001 + i);
+        EXPECT_EQ (stmt.Get<int64_t> ("height"), 11);
+        EXPECT_EQ (stmt.Get<int64_t> ("number"), 1'500 + i);
+        EXPECT_EQ (stmt.Get<std::string> ("text"), "b");
+      }
+    EXPECT_FALSE (stmt.Fetch ());
+  }
+
+  /* Verify every row's exact (id, height, v) in `extra` (IDs 2, 4, ..., 3000).  */
+  {
+    mypp::Statement stmt(*db.Get ());
+    stmt.Prepare (0, "SELECT `id`, `height`, `v` FROM `extra` ORDER BY `id`");
+    stmt.Query ();
+    for (int i = 0; i < 1'500; ++i)
+      {
+        ASSERT_TRUE (stmt.Fetch ());
+        EXPECT_EQ (stmt.Get<int64_t> ("id"), 2 * i + 2);
+        EXPECT_EQ (stmt.Get<int64_t> ("height"), 10);
+        EXPECT_EQ (stmt.Get<int64_t> ("v"), i);
+      }
+    EXPECT_FALSE (stmt.Fetch ());
+  }
+}
+
+TEST_F (ArchivalTests, AsyncUndoAndAbort)
+{
+  TestArchival arx(GetTempDbUrl ());
+
+  CoprocessorBatch batch;
+  batch.Add ("arx", arx);
+
+  const auto countTest = [this] ()
+    {
+      mypp::Statement stmt(*db.Get ());
+      stmt.Prepare (0, "SELECT COUNT(*) AS `cnt` FROM `test`");
+      stmt.Query ();
+      CHECK (stmt.Fetch ());
+      return stmt.Get<int64_t> ("cnt");
+    };
+
+  batch.BeginTransaction ();
+  RunBlock (batch, 10, Archival::Op::INITIALISATION);
+  batch.CommitTransaction ();
+
+  /* Undo in the same transaction after multiple async batch flushes.  */
+  batch.BeginTransaction ();
+  RunBlock (batch, 11, Archival::Op::FORWARD,
+            [] (Archival::Block& b) {
+              for (int i = 0; i < 2'500; ++i)
+                b.Insert ("test").Set ("number", i).Set ("text", "u");
+            });
+  RunBlock (batch, 11, Archival::Op::BACKWARD);
+  batch.CommitTransaction ();
+  EXPECT_EQ (countTest (), 0);
+  ExpectBlocks (10, 1, 0);
+
+  /* Abort after multiple async batch flushes, then commit a clean block.  */
+  batch.BeginTransaction ();
+  RunBlock (batch, 11, Archival::Op::FORWARD,
+            [] (Archival::Block& b) {
+              for (int i = 0; i < 2'500; ++i)
+                b.Insert ("test").Set ("number", i).Set ("text", "x");
+            });
+  batch.AbortTransaction ();
+  EXPECT_EQ (countTest (), 0);
+  ExpectBlocks (10, 1, 0);
+
+  batch.BeginTransaction ();
+  RunBlock (batch, 11, Archival::Op::FORWARD,
+            [] (Archival::Block& b) {
+              for (int i = 0; i < 1'200; ++i)
+                b.Insert ("test").Set ("number", i).Set ("text", "ok");
+            });
+  batch.CommitTransaction ();
+  ExpectBlocks (10, 2, 1'200);
+
+  /* Verify exact row contents and ID reuse starting at 1 across the batch boundary.  */
+  {
+    mypp::Statement stmt(*db.Get ());
+    stmt.Prepare (0, "SELECT `id`, `height`, `number`, `text` FROM `test` ORDER BY `id`");
+    stmt.Query ();
+    for (int i = 0; i < 1'200; ++i)
+      {
+        ASSERT_TRUE (stmt.Fetch ());
+        EXPECT_EQ (stmt.Get<int64_t> ("id"), i + 1);
+        EXPECT_EQ (stmt.Get<int64_t> ("height"), 11);
+        EXPECT_EQ (stmt.Get<int64_t> ("number"), i);
+        EXPECT_EQ (stmt.Get<std::string> ("text"), "ok");
+      }
+    EXPECT_FALSE (stmt.Fetch ());
+  }
+
+  /* Clear through the owned-connection instance and verify all tables are empty.  */
+  batch.Clear ();
+  ExpectBlocks (10, 0, 0);
+  EXPECT_EQ (countTest (), 0);
+}
+
+TEST_F (ArchivalTests, AsyncInsertionError)
+{
+  /* Construct TestArchival inside EXPECT_DEATH so the background writer
+     thread is only started in the forked child process.  */
+  const std::string url = GetTempDbUrl ();
+  EXPECT_DEATH (
+      {
+        TestArchival arx(url);
+        CoprocessorBatch batch;
+        batch.Add ("arx", arx);
+
+        batch.BeginTransaction ();
+        RunBlock (batch, 10, Archival::Op::INITIALISATION,
+                  [] (Archival::Block& b) {
+                    b.Insert ("test").Set ("number", 1).Set ("text", "a");
+                  });
+        batch.CommitTransaction ();
+
+        /* Occupy ID 2 directly on a separate connection so the next
+           async insert fails with a duplicate primary key.  */
+        mypp::Connection extra;
+        mypp::UrlParser p;
+        p.Parse (url);
+        extra.Connect (p.GetHost (), p.GetPort (), p.GetUser (),
+                       p.GetPassword (), p.GetDatabase ());
+        extra.Execute (R"(
+          INSERT INTO `test` (`id`, `height`, `number`, `text`)
+            VALUES (2, 11, 1, 'dup')
+        )");
+
+        batch.BeginTransaction ();
+        RunBlock (batch, 11, Archival::Op::FORWARD,
+                  [] (Archival::Block& b) {
+                    b.Insert ("test").Set ("number", 2).Set ("text", "b");
+                  });
+        batch.CommitTransaction ();
+      },
+      "Failed to insert into archival table `test`");
+}
+
+TEST_F (ArchivalTests, AsyncBackpressure)
+{
+  TestArchival arx(GetTempDbUrl ());
+  CoprocessorBatch batch;
+  batch.Add ("arx", arx);
+
+  const auto countTest = [this] ()
+    {
+      mypp::Statement stmt(*db.Get ());
+      stmt.Prepare (0, "SELECT COUNT(*) AS `cnt` FROM `test`");
+      stmt.Query ();
+      CHECK (stmt.Fetch ());
+      return stmt.Get<int64_t> ("cnt");
+    };
+
+  batch.BeginTransaction ();
+  RunBlock (batch, 10, Archival::Op::INITIALISATION);
+  batch.CommitTransaction ();
+
+  const auto fill = [] (const int n) {
+    return [n] (Archival::Block& b) {
+      for (int i = 0; i < n; ++i)
+        b.Insert ("test").Set ("number", i).Set ("text", "bp");
+    };
+  };
+
+  /* Exceed MAX_QUEUED_BATCHES (32 * 1,000 = 32,000 rows), then undo and abort.  */
+  batch.BeginTransaction ();
+  RunBlock (batch, 11, Archival::Op::FORWARD, fill (40'000));
+  RunBlock (batch, 11, Archival::Op::BACKWARD);
+  batch.CommitTransaction ();
+  ExpectBlocks (10, 1, 0);
+  EXPECT_EQ (countTest (), 0);
+
+  batch.BeginTransaction ();
+  RunBlock (batch, 11, Archival::Op::FORWARD, fill (40'000));
+  batch.AbortTransaction ();
+  ExpectBlocks (10, 1, 0);
+  EXPECT_EQ (countTest (), 0);
+
+  /* Destroy with an open transaction and queued batches; verify rollback.  */
+  {
+    TestArchival arx2(GetTempDbUrl ());
+    CoprocessorBatch b2;
+    b2.Add ("arx", arx2);
+    b2.BeginTransaction ();
+    RunBlock (b2, 11, Archival::Op::FORWARD, fill (35'000));
+  }
+  ExpectBlocks (10, 1, 0);
+  EXPECT_EQ (countTest (), 0);
+
+  batch.BeginTransaction ();
+  RunBlock (batch, 11, Archival::Op::FORWARD, fill (35'678));
+  batch.CommitTransaction ();
+  ExpectBlocks (10, 2, 35'678);
+
+  /* Verify every row's exact (id, height, number, text) in order.  */
+  {
+    mypp::Statement stmt(*db.Get ());
+    stmt.Prepare (0, "SELECT `id`, `height`, `number`, `text` FROM `test` ORDER BY `id`");
+    stmt.Query ();
+    for (int i = 0; i < 35'678; ++i)
+      {
+        ASSERT_TRUE (stmt.Fetch ());
+        EXPECT_EQ (stmt.Get<int64_t> ("id"), i + 1);
+        EXPECT_EQ (stmt.Get<int64_t> ("height"), 11);
+        EXPECT_EQ (stmt.Get<int64_t> ("number"), i);
+        EXPECT_EQ (stmt.Get<std::string> ("text"), "bp");
+      }
+    EXPECT_FALSE (stmt.Fetch ());
+  }
 }
 
 } // anonymous namespace

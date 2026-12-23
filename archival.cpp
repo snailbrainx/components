@@ -28,6 +28,9 @@ namespace
  */
 constexpr size_t MAX_PENDING_ROWS = 1'000;
 
+/** Maximum queued batches before applying backpressure on the producer.  */
+constexpr size_t MAX_QUEUED_BATCHES = 32;
+
 /**
  * Generic schema managed by the library itself.  Application-specific tables
  * are created by the concrete subclass in SetupSchema.
@@ -67,6 +70,7 @@ Archival::Archival (const std::string& url)
   db = &ownedDb;
 
   SetupGenericSchema ();
+  StartWriterThread ();
 }
 
 Archival::Archival (mypp::Connection& d)
@@ -90,6 +94,96 @@ Archival::~Archival ()
         /* We just try to abort, and if an issue occurs, ignore it so that
            we do not mess up destruction.  */
       }
+
+  StopWriterThread ();
+}
+
+void
+Archival::StartWriterThread ()
+{
+  if (db == nullptr || writerThread.joinable ())
+    return;
+  writerStop = false;
+  writerActive = false;
+  writerThread = std::thread (&Archival::WriterLoop, this);
+}
+
+void
+Archival::StopWriterThread ()
+{
+  if (!writerThread.joinable ())
+    return;
+  {
+    std::lock_guard lock (mutWriter);
+    writerStop = true;
+  }
+  cvWriter.notify_all ();
+  writerThread.join ();
+}
+
+void
+Archival::WriterLoop ()
+{
+  while (true)
+    {
+      QueuedBatch batch;
+      {
+        std::unique_lock lock (mutWriter);
+        cvWriter.wait (lock, [this] {
+          return writerStop || !writeQueue.empty ();
+        });
+        if (writeQueue.empty ())
+          return;
+        batch = std::move (writeQueue.front ());
+        writeQueue.pop_front ();
+        writerActive = true;
+        cvSpace.notify_one ();
+      }
+
+      WritePendingTable (batch.table, batch.rows);
+
+      {
+        std::lock_guard lock (mutWriter);
+        writerActive = false;
+        if (writeQueue.empty ())
+          cvSpace.notify_all ();
+      }
+    }
+}
+
+void
+Archival::EnqueuePendingTable (const std::string& table, PendingRows&& rows)
+{
+  std::unique_lock lock (mutWriter);
+  cvSpace.wait (lock, [this] {
+    return writeQueue.size () < MAX_QUEUED_BATCHES;
+  });
+  writeQueue.push_back (QueuedBatch{table, std::move (rows)});
+  lock.unlock ();
+  cvWriter.notify_one ();
+}
+
+void
+Archival::DrainWriter ()
+{
+  if (!writerThread.joinable ())
+    return;
+  std::unique_lock lock (mutWriter);
+  cvSpace.wait (lock, [this] {
+    return writeQueue.empty () && !writerActive;
+  });
+}
+
+void
+Archival::DiscardQueuedWrites ()
+{
+  if (!writerThread.joinable ())
+    return;
+  std::unique_lock lock (mutWriter);
+  writeQueue.clear ();
+  cvSpace.wait (lock, [this] {
+    return !writerActive;
+  });
 }
 
 void
@@ -255,8 +349,12 @@ Archival::QueueRow (const std::string& table,
 
   if (rows.num >= MAX_PENDING_ROWS)
     {
-      WritePendingTable (table, rows);
+      PendingRows batch = std::move (rows);
       pendingRows.erase (table);
+      if (writerThread.joinable ())
+        EnqueuePendingTable (table, std::move (batch));
+      else
+        WritePendingTable (table, batch);
     }
 }
 
@@ -324,6 +422,15 @@ Archival::WritePendingTable (const std::string& table, PendingRows& rows)
 void
 Archival::WritePending ()
 {
+  if (writerThread.joinable ())
+    {
+      for (auto& entry : pendingRows)
+        EnqueuePendingTable (entry.first, std::move (entry.second));
+      pendingRows.clear ();
+      DrainWriter ();
+      return;
+    }
+
   for (auto& entry : pendingRows)
     WritePendingTable (entry.first, entry.second);
 
@@ -374,6 +481,7 @@ Archival::AbortTransaction ()
   active = false;
   lastBlock.reset ();
   pendingRows.clear ();
+  DiscardQueuedWrites ();
 
   LOG (WARNING) << "Aborting still active MySQL transaction";
   try
@@ -393,6 +501,8 @@ Archival::Clear ()
 {
   CHECK (db != nullptr) << "Archival has no database connection";
   CHECK (initialised) << "Archival has not been initialised";
+
+  DrainWriter ();
 
   LOG (INFO) << "Resetting the archival database...";
 

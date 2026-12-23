@@ -13,14 +13,17 @@
 
 #include <json/json.h>
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -69,9 +72,12 @@ private:
   std::map<std::string, std::unique_ptr<mypp::Statement>> prepared;
 
   /**
-   * Lock for the prepared statements.  This class is not used concurrently,
-   * so this will not cause any contention, and is just an extra security
-   * measure.
+   * Lock for the prepared-statement map.  In owned-connection mode, a single
+   * background writer thread executes queued batch INSERTs while the single
+   * producer thread runs all other operations (transaction control, reads,
+   * deletes) only after draining or discarding the writer, so the underlying
+   * connection is never used concurrently.  Owned instances start a worker
+   * thread and must not be used across fork() without exec().
    */
   std::mutex mutPrepared;
 
@@ -149,6 +155,28 @@ private:
 
   /** Rows of the current transaction that are not yet written, by table.  */
   std::map<std::string, PendingRows> pendingRows;
+
+  /** Queued batch for the background writer thread (owned-connection mode).  */
+  struct QueuedBatch
+  {
+    std::string table;
+    PendingRows rows;
+  };
+
+  std::mutex mutWriter;
+  std::condition_variable cvWriter;
+  std::condition_variable cvSpace;
+  std::deque<QueuedBatch> writeQueue;
+  bool writerStop = false;
+  bool writerActive = false;
+  std::thread writerThread;
+
+  void StartWriterThread ();
+  void StopWriterThread ();
+  void WriterLoop ();
+  void EnqueuePendingTable (const std::string& table, PendingRows&& rows);
+  void DrainWriter ();
+  void DiscardQueuedWrites ();
 
   /** Set to true if the "test" table has been added.  */
   bool testTable = false;
